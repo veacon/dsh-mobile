@@ -1,0 +1,96 @@
+name: Build unsigned DSH Mobile IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: dsh-ipa-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: saya-ch/dsh-mobile
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select newest installed Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$candidate" ]]; then
+            echo "::error::No Xcode installation found"
+            exit 1
+          fi
+          sudo xcode-select --switch "$candidate"
+          xcodebuild -version
+          swift --version
+
+      - name: Build unsigned app for iOS device
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          derived="$RUNNER_TEMP/derived"
+          mkdir -p "$derived"
+          xcodebuild \
+            -project apps/ios/DSHMobilePreview.xcodeproj \
+            -scheme DSHMobilePreview \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$derived" \
+            -parallelizeTargets NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            CODE_SIGN_ENTITLEMENTS= \
+            ENTITLEMENTS_REQUIRED=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+          app="$derived/Build/Products/Release-iphoneos/DSHMobilePreview.app"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::Built app not found at $app"
+            find "$derived/Build/Products" -maxdepth 3 -type d -name '*.app' -print || true
+            exit 1
+          fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "Built app: $app" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Package Payload into IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="${{ steps.build.outputs.app }}"
+          stage="$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$stage/Payload"
+          cp -R "$app" "$stage/Payload/DSHMobilePreview.app"
+          (cd "$stage" && zip -qry "$RUNNER_TEMP/DSHMobilePreview-unsigned.ipa" Payload)
+          ls -lh "$RUNNER_TEMP/DSHMobilePreview-unsigned.ipa"
+          shasum -a 256 "$RUNNER_TEMP/DSHMobilePreview-unsigned.ipa" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSHMobilePreview-unsigned-ipa
+          path: ${{ runner.temp }}/DSHMobilePreview-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log (failure diagnostics)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
